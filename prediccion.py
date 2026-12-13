@@ -14,6 +14,7 @@ Se registra en app.py como Blueprint mediante prediccion.registrar(app):
 import math
 from contextlib import closing
 from datetime import date, timedelta
+from uuid import UUID
 
 import numpy as np
 from flask import Blueprint, abort, jsonify, request
@@ -33,6 +34,11 @@ HORIZONTE_DIAS = 120       # dias futuros a pronosticar
 DIAS_REPOSICION = 7        # tiempo de reposicion (lead time)
 DIAS_COBERTURA = 30        # dias objetivo para la cantidad sugerida
 Z_SERVICIO = 1.65          # nivel de servicio ~95 % para el stock de seguridad
+LINEA_BASE_PERDIDAS = 3    # ventas al mes, supuesto de la EV03
+META_PERDIDAS = 1          # ventas al mes, meta del piloto
+MAE_MAXIMO_PILOTO = 0.65   # unidades/día por modelo, umbral propuesto
+DIAS_REVISION = 7
+DIAS_REENTRENAMIENTO = 30
 
 # Multiplicador por dia de la semana (0=lunes .. 6=domingo; promedio = 1,0)
 PATRON_SEMANAL = np.array([0.55, 0.65, 0.80, 1.00, 1.65, 1.95, 0.40], dtype=float)
@@ -53,14 +59,28 @@ CREATE TABLE IF NOT EXISTS ventas (
     simulado INTEGER NOT NULL DEFAULT 0 CHECK (simulado IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_ventas_modelo_fecha ON ventas (modelo, fecha);
+CREATE TABLE IF NOT EXISTS ventas_perdidas (
+    operacion_id TEXT PRIMARY KEY NOT NULL,
+    fecha        TEXT NOT NULL,
+    celular_id   INTEGER NOT NULL,
+    modelo       TEXT NOT NULL,
+    cantidad     INTEGER NOT NULL CHECK (cantidad > 0),
+    stock        INTEGER NOT NULL CHECK (stock >= 0 AND stock < cantidad)
+);
+CREATE INDEX IF NOT EXISTS idx_ventas_perdidas_fecha ON ventas_perdidas (fecha);
+CREATE TABLE IF NOT EXISTS jornadas_confirmadas (
+    fecha TEXT PRIMARY KEY NOT NULL
+);
 """
 
 
 # ------------------------------------------------------------------ base de datos
 def iniciar_tabla_ventas():
-    """Crea la tabla 'ventas' y, si esta vacia, siembra 90 dias simulados."""
+    """Inicializa ventas y seguimiento. Solo siembra ventas si la tabla está vacía."""
     with closing(db.conectar()) as con, con:
         con.executescript(ESQUEMA_VENTAS)
+        con.execute("INSERT OR IGNORE INTO estado VALUES ('inicio_piloto', ?)",
+                    (date.today().isoformat(),))
         if con.execute("SELECT COUNT(*) FROM ventas").fetchone()[0] > 0:
             return
 
@@ -109,6 +129,20 @@ def _matriz_features(indices, fechas):
     dows = np.fromiter((f.weekday() for f in fechas), dtype=int, count=len(fechas))
     onehot = np.eye(7, dtype=float)[dows]
     return np.hstack([t, onehot])
+
+
+def _evaluar_regresion(X, y):
+    """Reserva las últimas 20 observaciones y compara ambos métodos en ese tramo."""
+    if len(y) < DIAS_EVALUACION + DIAS_BASELINE:
+        return None, None
+
+    X_tr, y_tr = X[:-DIAS_EVALUACION], y[:-DIAS_EVALUACION]
+    X_te, y_te = X[-DIAS_EVALUACION:], y[-DIAS_EVALUACION:]
+    reg = LinearRegression().fit(X_tr, y_tr)
+    estimado = np.clip(reg.predict(X_te), 0.0, None)
+    promedio = float(np.mean(y_tr[-DIAS_BASELINE:]))
+    return (round(float(np.mean(np.abs(y_te - estimado))), 3),
+            round(float(np.mean(np.abs(y_te - promedio))), 3))
 
 
 def _serie_diaria(con, modelo, hoy):
@@ -172,17 +206,7 @@ def _predecir_modelo(celular, fechas, y, tiene_sim, hoy):
     X = _matriz_features(indices, fechas)
 
     # 1) Evaluacion: entrenar sin los ultimos 20 dias y comparar MAE vs promedio de 14 dias previos
-    mae_modelo = None
-    mae_promedio = None
-    if n >= DIAS_EVALUACION + DIAS_BASELINE:
-        X_tr, y_tr = X[:-DIAS_EVALUACION], y[:-DIAS_EVALUACION]
-        X_te, y_te = X[-DIAS_EVALUACION:], y[-DIAS_EVALUACION:]
-        reg_eval = LinearRegression().fit(X_tr, y_tr)
-        pred_eval = np.clip(reg_eval.predict(X_te), 0.0, None)
-        mae_modelo = round(float(np.mean(np.abs(y_te - pred_eval))), 3)
-
-        prom_14 = float(np.mean(y_tr[-DIAS_BASELINE:]))
-        mae_promedio = round(float(np.mean(np.abs(y_te - prom_14))), 3)
+    mae_modelo, mae_promedio = _evaluar_regresion(X, y)
 
     # 2) Modelo final con todo el historial
     reg_final = LinearRegression().fit(X, y)
@@ -328,6 +352,134 @@ def lineas_contexto():
             f"{ev['mae_promedio']}."
         )
     return lineas
+
+
+# ------------------------------------------------------------------ seguimiento del piloto
+def _evaluacion_piloto(con):
+    fechas = [date.fromisoformat(r[0]) for r in con.execute(
+        "SELECT fecha FROM jornadas_confirmadas ORDER BY fecha"
+    )]
+    ventas = {}
+    for fila in con.execute(
+        "SELECT v.modelo, v.fecha, SUM(v.cantidad) AS total FROM ventas v"
+        " JOIN jornadas_confirmadas j ON j.fecha = v.fecha"
+        " WHERE v.simulado = 0 GROUP BY v.modelo, v.fecha"
+    ):
+        ventas.setdefault(fila["modelo"], {})[date.fromisoformat(fila["fecha"])] = fila["total"]
+
+    items = []
+    for celular in con.execute("SELECT nombre, marca FROM celulares ORDER BY id"):
+        cantidades = ventas.get(celular["nombre"], {})
+        primera_venta = min(cantidades, default=None)
+        dias = [f for f in fechas if f >= primera_venta] if primera_venta else []
+        mae = promedio = None
+        estado = "sin_datos"
+        fecha_previa = None
+        if len(dias) >= DIAS_EVALUACION + DIAS_BASELINE:
+            X = _matriz_features([(f - dias[0]).days for f in dias], dias)
+            y = np.array([cantidades.get(f, 0) for f in dias], dtype=float)
+            mae, promedio = _evaluar_regresion(X, y)
+            estado = "en_rango" if mae <= promedio else "vigilar"
+            corte = dias[-1] - timedelta(days=DIAS_REVISION)
+            n = sum(f <= corte for f in dias)
+            mae_previo, promedio_previo = _evaluar_regresion(X[:n], y[:n])
+            if mae_previo is not None:
+                fecha_previa = dias[n - 1].isoformat()
+                if estado == "vigilar" and mae_previo > promedio_previo:
+                    estado = "revisar"
+        items.append({"modelo": f"{celular['marca']} {celular['nombre']}",
+                      "jornadas": len(dias), "mae_modelo": mae, "mae_promedio": promedio,
+                      "cumple_meta": mae <= MAE_MAXIMO_PILOTO if mae is not None else None,
+                      "fecha_corte": dias[-1].isoformat() if dias else None,
+                      "fecha_corte_previo": fecha_previa, "estado": estado})
+
+    return {"jornadas_confirmadas": len(fechas),
+            "ultima_jornada": fechas[-1].isoformat() if fechas else None,
+            "jornadas_minimas": DIAS_EVALUACION + DIAS_BASELINE,
+            "dias_evaluacion": DIAS_EVALUACION, "dias_baseline": DIAS_BASELINE,
+            "mae_maximo": MAE_MAXIMO_PILOTO,
+            "dias_revision": DIAS_REVISION, "dias_reentrenamiento": DIAS_REENTRENAMIENTO,
+            "items": items}
+
+
+@bp.get("/api/seguimiento-stock")
+def seguimiento_stock():
+    hoy = date.today()
+    inicio_mes = hoy.replace(day=1).isoformat()
+    with closing(db.conectar()) as con, con:
+        con.execute("BEGIN")
+        inicio_piloto = con.execute("SELECT valor FROM estado WHERE clave = 'inicio_piloto'").fetchone()[0]
+        perdidas = con.execute(
+            "SELECT COUNT(*) AS ventas, COALESCE(SUM(cantidad), 0) AS unidades"
+            " FROM ventas_perdidas WHERE fecha >= ? AND fecha <= ?", (inicio_mes, hoy.isoformat()),
+        ).fetchone()
+        ultimas = con.execute(
+            "SELECT fecha, modelo, cantidad, stock FROM ventas_perdidas"
+            " WHERE fecha >= ? AND fecha <= ? ORDER BY rowid DESC LIMIT 5", (inicio_mes, hoy.isoformat()),
+        ).fetchall()
+        evaluacion = _evaluacion_piloto(con)
+
+    return jsonify({"inicio_piloto": inicio_piloto,
+                    "inicio_mes": inicio_mes, "fecha_actual": hoy.isoformat(),
+                    "ultima_fecha_confirmable": (hoy - timedelta(days=1)).isoformat(),
+                    "linea_base_mensual": LINEA_BASE_PERDIDAS, "meta_mensual": META_PERDIDAS,
+                    "ventas_perdidas_mes": perdidas["ventas"], "unidades_pedidas_mes": perdidas["unidades"],
+                    "ventas_perdidas_recientes": [dict(r) for r in ultimas], "evaluacion": evaluacion})
+
+
+@bp.post("/api/ventas-perdidas")
+def registrar_venta_perdida():
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict):
+        abort(400, "Se esperaba un cuerpo JSON (objeto).")
+    try:
+        celular_id = _entero_estricto(datos["celular_id"])
+        cantidad = _entero_estricto(datos["cantidad"])
+        operacion_id = str(UUID(str(datos["operacion_id"])))
+    except (KeyError, ValueError):
+        abort(400, "Envía celular_id y cantidad enteros, y operacion_id como UUID.")
+    if not (0 < celular_id < 2**63 and 0 < cantidad <= 1_000_000):
+        abort(400, "Selecciona un modelo válido e ingresa entre 1 y 1.000.000 de unidades.")
+
+    with closing(db.conectar()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        previa = con.execute("SELECT * FROM ventas_perdidas WHERE operacion_id = ?",
+                             (operacion_id,)).fetchone()
+        if previa is not None:
+            if previa["celular_id"] != celular_id or previa["cantidad"] != cantidad:
+                abort(409, "Ese identificador ya corresponde a otra venta perdida.")
+            return jsonify(dict(previa))
+
+        celular = con.execute("SELECT nombre, cantidad FROM celulares WHERE id = ?", (celular_id,)).fetchone()
+        if celular is None:
+            abort(404, "El modelo ya no está en el catálogo.")
+        if cantidad <= celular["cantidad"]:
+            abort(409, f"Hay {celular['cantidad']} unidades disponibles. Registra una venta perdida solo si falta stock.")
+
+        perdida = {"operacion_id": operacion_id, "fecha": date.today().isoformat(), "celular_id": celular_id,
+                   "modelo": celular["nombre"], "cantidad": cantidad, "stock": celular["cantidad"]}
+        con.execute(
+            "INSERT INTO ventas_perdidas (operacion_id, fecha, celular_id, modelo, cantidad, stock)"
+            " VALUES (:operacion_id, :fecha, :celular_id, :modelo, :cantidad, :stock)", perdida,
+        )
+    return jsonify(perdida), 201
+
+
+@bp.post("/api/jornadas-confirmadas")
+def confirmar_jornada():
+    datos = request.get_json(silent=True)
+    if not isinstance(datos, dict):
+        abort(400, "Se esperaba un cuerpo JSON (objeto).")
+    try:
+        fecha = date.fromisoformat(datos.get("fecha", ""))
+    except (TypeError, ValueError):
+        abort(400, "Envía la fecha de la jornada en formato AAAA-MM-DD.")
+    with closing(db.conectar()) as con, con:
+        inicio = con.execute("SELECT valor FROM estado WHERE clave = 'inicio_piloto'").fetchone()[0]
+        if not (date.fromisoformat(inicio) <= fecha < date.today()):
+            abort(400, "Elige una fecha del piloto anterior a hoy.")
+        con.execute("INSERT OR IGNORE INTO jornadas_confirmadas (fecha) VALUES (?)", (fecha.isoformat(),))
+    return jsonify({"fecha": fecha.isoformat()})
 
 
 # ------------------------------------------------------------------ endpoints

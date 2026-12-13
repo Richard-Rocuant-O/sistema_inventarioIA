@@ -15,12 +15,23 @@
   };
 
   const ESTADOS_PRED = {
-    agotado: { texto: "Agotado", clase: "chip mal" },
-    critico: { texto: "Crítico (≤ 7 d)", clase: "chip mal" },
-    reponer: { texto: "Reponer", clase: "chip aviso" },
-    ok: { texto: "OK", clase: "chip ok" },
-    sin_datos: { texto: "Sin datos", clase: "chip" },
+    agotado: { texto: "Agotado", clase: "chip mal", accion: "Revisar compra hoy" },
+    critico: { texto: "Crítico", clase: "chip mal", accion: "Revisar compra hoy" },
+    reponer: { texto: "Reponer", clase: "chip aviso", accion: "Revisar cantidad sugerida" },
+    ok: { texto: "OK", clase: "chip ok", accion: "Mantener seguimiento" },
+    sin_datos: { texto: "Sin datos", clase: "chip", accion: "Revisar manualmente" },
   };
+
+  const ESTADOS_PILOTO = {
+    sin_datos: { texto: "Faltan datos", clase: "chip" },
+    en_rango: { texto: "Iguala o mejora el promedio", clase: "chip ok" },
+    vigilar: { texto: "Vigilar: error superior", clase: "chip aviso" },
+    revisar: { texto: "Revisar datos y modelo", clase: "chip mal" },
+  };
+
+  const formatoMae = new Intl.NumberFormat("es-CL", { maximumFractionDigits: 3 });
+  let pedidoPendiente = null;
+  let revisionSeguimiento = 0;
 
   function nodo(tag, clase, texto) {
     const el = document.createElement(tag);
@@ -166,7 +177,7 @@
         const tdSug = nodo("td", "num", it.cantidad_sugerida != null ? it.cantidad_sugerida : "—");
 
         const tdEstado = document.createElement("td");
-        tdEstado.append(nodo("span", est.clase, est.texto));
+        tdEstado.append(nodo("span", est.clase, est.texto), nodo("div", "det", est.accion));
 
         tr.append(tdModelo, tdStock, tdVenta, tdDias, tdFecha, tdReorden, tdSug, tdEstado);
         cuerpo.append(tr);
@@ -179,13 +190,99 @@
     }
   }
 
+  // ------------------------------------------------------------ seguimiento del piloto
+  async function cargarSeguimiento() {
+    const turno = ++revisionSeguimiento;
+    const estado = q("#piloto-estado");
+    try {
+      const datos = await pedirJson("/seguimiento-stock");
+      if (turno !== revisionSeguimiento) return;
+      const { evaluacion } = datos;
+      const mes = datos.inicio_mes.slice(0, 7);
+      q("#perdidas-resumen").textContent =
+        `${mes}: ${datos.ventas_perdidas_mes} ventas perdidas registradas (${datos.unidades_pedidas_mes} unidades pedidas). ` +
+        `Línea base estimada: ${datos.linea_base_mensual} al mes. Meta del piloto: máximo ${datos.meta_mensual} al mes.`;
+      const ultimas = datos.ventas_perdidas_recientes;
+      q("#perdidas-recientes").hidden = !ultimas.length;
+      q("#tabla-perdidas tbody").replaceChildren(...ultimas.map((p) => {
+        const fila = nodo("tr");
+        fila.append(nodo("td", "", p.fecha), nodo("td", "", p.modelo),
+          nodo("td", "num", p.cantidad), nodo("td", "num", p.stock));
+        return fila;
+      }));
+
+      const fecha = q("#jornada-fecha");
+      fecha.min = datos.inicio_piloto;
+      fecha.max = datos.ultima_fecha_confirmable;
+      const puedeConfirmar = fecha.min <= fecha.max;
+      if (puedeConfirmar && !fecha.value && evaluacion.ultima_jornada !== fecha.max) fecha.value = fecha.max;
+      fecha.disabled = !puedeConfirmar;
+      q("#btn-confirmar-jornada").disabled = !puedeConfirmar;
+      estado.textContent = `${evaluacion.jornadas_confirmadas} jornadas confirmadas desde ${datos.inicio_piloto}. ` +
+        (puedeConfirmar ? `Se necesitan al menos ${evaluacion.jornadas_minimas} jornadas útiles por modelo.`
+          : "Podrás confirmar la primera jornada a partir de mañana.");
+      q("#piloto-politica").textContent =
+        `Revisar cada ${evaluacion.dias_revision} días el error absoluto medio (MAE) de las últimas ` +
+        `${evaluacion.dias_evaluacion} jornadas útiles frente al promedio de las ${evaluacion.dias_baseline} anteriores. ` +
+        `Meta técnica propuesta: MAE de hasta ${formatoMae.format(evaluacion.mae_maximo)} unidades/día por modelo. ` +
+        `Si el MAE supera al promedio en dos cortes semanales, revisar los datos y el modelo. ` +
+        `Reentrenamiento previsto cada ${evaluacion.dias_reentrenamiento} días con datos suficientes.`;
+
+      q("#res-evaluacion-piloto").hidden = !evaluacion.items.length;
+      q("#tabla-evaluacion-piloto tbody").replaceChildren(...evaluacion.items.map((it) => {
+        const meta = ESTADOS_PILOTO[it.estado];
+        const fila = nodo("tr");
+        const fechaCorte = it.mae_modelo == null ? "—" : it.fecha_corte;
+        const etiqueta = nodo("td");
+        etiqueta.append(nodo("span", meta.clase, meta.texto));
+        if (it.cumple_meta != null) etiqueta.append(nodo("div", "det", it.cumple_meta ? "Dentro de la meta técnica" : "Fuera de la meta técnica"));
+        if (it.estado === "revisar") etiqueta.append(nodo("div", "det", `Corte previo: ${it.fecha_corte_previo}`));
+        fila.append(nodo("td", "modelo", it.modelo), nodo("td", "num", it.jornadas), nodo("td", "", fechaCorte),
+          nodo("td", "num", it.mae_modelo == null ? "—" : formatoMae.format(it.mae_modelo)),
+          nodo("td", "num", it.mae_promedio == null ? "—" : formatoMae.format(it.mae_promedio)), etiqueta);
+        return fila;
+      }));
+    } catch (e) {
+      if (turno !== revisionSeguimiento) return;
+      const mensaje = "No se pudo cargar el seguimiento: " + e.message;
+      estado.textContent = mensaje;
+      q("#perdidas-resumen").textContent = mensaje;
+      q("#perdidas-recientes").hidden = true;
+      q("#res-evaluacion-piloto").hidden = true;
+    }
+  }
+
+  async function confirmarJornada(ev) {
+    ev.preventDefault();
+    const fecha = q("#jornada-fecha");
+    const btn = q("#btn-confirmar-jornada");
+    const estado = q("#piloto-estado");
+    btn.disabled = true;
+    try {
+      const res = await pedirJson("/jornadas-confirmadas", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fecha: fecha.value }),
+      });
+      fecha.value = "";
+      await cargarSeguimiento();
+      estado.prepend(`Jornada ${res.fecha} confirmada. `);
+    } catch (e) {
+      estado.textContent = e.message;
+    } finally {
+      btn.disabled = fecha.disabled;
+    }
+  }
+
   // ------------------------------------------------------------ venta
   async function enviarVenta(ev) {
     ev.preventDefault();
     const sel = q("#venta-modelo");
     const inp = q("#venta-cantidad");
     const btn = q("#btn-vender");
-    if (!sel || !inp || !btn) return;
+    const btnPerdida = q("#btn-venta-perdida");
+    if (!sel || !inp || !btn || !btnPerdida || btn.disabled) return;
+    const ventaPerdida = ev.submitter === btnPerdida;
 
     const celularId = Number(sel.value);
     const cantidad = Number(inp.value);
@@ -198,14 +295,29 @@
       return;
     }
 
-    btn.disabled = true;
+    btn.disabled = btnPerdida.disabled = true;
     try {
-      const res = await pedirJson("/ventas", {
+      const datos = { celular_id: celularId, cantidad };
+      if (ventaPerdida) {
+        if (!pedidoPendiente || pedidoPendiente.celular_id !== celularId || pedidoPendiente.cantidad !== cantidad) {
+          const bloques = crypto.getRandomValues(new Uint32Array(4));
+          const id = Array.from(bloques, (n) => n.toString(16).padStart(8, "0")).join("");
+          pedidoPendiente = { ...datos, operacion_id: id };
+        }
+        datos.operacion_id = pedidoPendiente.operacion_id;
+      }
+      const res = await pedirJson(ventaPerdida ? "/ventas-perdidas" : "/ventas", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ celular_id: celularId, cantidad }),
+        body: JSON.stringify(datos),
       });
       inp.value = "1";
+      if (ventaPerdida) {
+        pedidoPendiente = null;
+        avisar(`Venta perdida registrada: ${res.cantidad} × ${res.modelo} (stock: ${res.stock}).`);
+        await cargarSeguimiento();
+        return;
+      }
       avisar(`Venta registrada: ${res.cantidad} × ${res.modelo} (stock restante: ${res.stock_nuevo}).`);
       if (typeof window.cargar === "function") await window.cargar();
       await Promise.all([cargarModelosVenta(), cargarHistorial()]);
@@ -214,7 +326,7 @@
     } catch (e) {
       avisar(e.message, true);
     } finally {
-      btn.disabled = false;
+      btn.disabled = btnPerdida.disabled = false;
     }
   }
 
@@ -232,9 +344,12 @@
       cargarModelosVenta();
     });
     if (selModelo) selModelo.addEventListener("focus", cargarModelosVenta);
+    q("#form-jornada")?.addEventListener("submit", confirmarJornada);
+    q("#btn-refrescar-piloto")?.addEventListener("click", cargarSeguimiento);
 
     cargarModelosVenta();
     cargarHistorial();
+    if (q("#form-jornada")) cargarSeguimiento();
   }
 
   if (document.readyState === "loading") {

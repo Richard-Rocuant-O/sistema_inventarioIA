@@ -144,6 +144,12 @@ Debajo de **Catálogo y stock** el panel incluye la sección **Ventas y predicci
 
 > **Supuesto del caso (ventas simuladas):** si la tabla `ventas` está vacía al iniciar, el sistema genera automáticamente **90 días de ventas simuladas** con semilla fija (patrón semanal + tendencia leve, distribución de Poisson), marcadas con `simulado = 1`. Las ventas registradas desde el panel o la API se guardan como datos reales (`simulado = 0`). La respuesta de `GET /api/prediccion` y el panel indican explícitamente cuando existen datos simulados.
 
+### Seguimiento del piloto EV04
+
+- Para contar un pedido perdido por falta de stock, elige el modelo, indica el total solicitado y pulsa **Registrar venta perdida**. Cada pedido que no se concretó cuenta una vez. El panel muestra el acumulado del mes calendario junto a la línea base estimada de 3 ventas perdidas al mes y la meta de máximo 1.
+- Durante el piloto, confirma una jornada pasada después de verificar que sus ventas concretadas estén registradas, incluso si hubo cero. La evaluación utiliza exclusivamente jornadas confirmadas y ventas registradas desde el panel o `POST /api/ventas`. Se necesitan 34 jornadas útiles por modelo desde su primera venta confirmada y se reservan las 20 más recientes para medir el error.
+- El seguimiento compara el error absoluto medio de la regresión con el de un promedio simple. La meta técnica propuesta es un error de hasta 0,65 unidades/día por modelo. Si el error supera al del promedio simple en el corte actual y en uno de al menos 7 días antes, el panel pide revisar datos y modelo. La evaluación del piloto es independiente del pronóstico de demostración. El plan propone evaluar el reentrenamiento cada 30 días con datos suficientes y decidir su incorporación tras comparar los errores.
+
 ## Si algo no funciona
 
 - **"El servidor tuvo un error interno" al leer una caja**: falta un motor OCR. Ejecuta

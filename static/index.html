@@ -55,16 +55,31 @@
     <div class="panel-cab">
       <h2>Ventas y predicción de stock (ML)</h2>
     </div>
-    <p class="ayuda">Registra una venta para descontar stock, consulta las últimas 20 operaciones del inventario y genera el pronóstico de quiebre de stock mediante regresión lineal (tendencia + día de la semana).</p>
+    <p class="ayuda">Registra una venta o, si un pedido se perdió por falta de stock, registra el pedido completo que quedó sin atender.</p>
 
     <form id="form-venta" class="barra">
       <select id="venta-modelo" aria-label="Modelo a vender" required>
         <option value="">Cargando modelos…</option>
       </select>
-      <input id="venta-cantidad" type="number" min="1" step="1" value="1" aria-label="Cantidad a vender" required>
+      <input id="venta-cantidad" type="number" min="1" step="1" value="1" aria-label="Unidades solicitadas" required>
       <button id="btn-vender" class="btn" type="submit">Vender</button>
+      <button id="btn-venta-perdida" class="btn btn-claro" type="submit">Registrar venta perdida</button>
       <span id="venta-estado" class="ayuda" role="status" aria-live="polite" style="margin:0"></span>
     </form>
+
+    <div class="seguimiento-stock">
+      <h3>Ventas perdidas por quiebre</h3>
+      <p id="perdidas-resumen" role="status">Cargando indicador mensual…</p>
+      <div id="perdidas-recientes" class="tabla-wrap" hidden>
+        <table class="mini" id="tabla-perdidas">
+          <caption>Últimos pedidos perdidos en el mes</caption>
+          <thead><tr>
+            <th>Fecha</th><th>Modelo</th><th class="num">Unidades pedidas</th><th class="num">Stock al registrar</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
 
     <div class="barra" style="margin-top:14px">
       <button id="btn-prediccion" class="btn" type="button">Generar predicción de quiebre de stock (ML)</button>
@@ -84,9 +99,34 @@
               <th>Fecha est. <small>(cálculo: hoy + días hasta agotarse)</small></th>
               <th class="num">Punto reorden <small>(cálculo: venta/día × 7 días de reposición + margen de seguridad)</small></th>
               <th class="num">Sugerido (30 d) <small>(cálculo: ventas pronosticadas de 30 días − stock)</small></th>
-              <th>Estado <small>(regla: stock vs. punto de reorden; crítico si se agota en 7 días o menos)</small></th>
+              <th>Estado y acción <small>(crítico si se agota antes o al cumplirse el plazo de reposición)</small></th>
             </tr>
           </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="seguimiento-stock">
+      <div class="panel-cab">
+        <h3>Seguimiento del pronóstico</h3>
+        <button id="btn-refrescar-piloto" class="btn btn-claro btn-mini" type="button">Actualizar seguimiento</button>
+      </div>
+      <p class="ayuda">Confirma una jornada pasada una vez revisadas las ventas registradas en el panel, incluso si ese día hubo cero ventas.</p>
+      <form id="form-jornada" class="barra">
+        <label for="jornada-fecha">Fecha</label>
+        <input type="date" id="jornada-fecha" required disabled>
+        <button id="btn-confirmar-jornada" class="btn btn-claro" type="submit" disabled>Confirmar jornada</button>
+      </form>
+      <p id="piloto-estado" class="ayuda" role="status">Cargando seguimiento…</p>
+      <p id="piloto-politica" class="ayuda"></p>
+      <div class="tabla-wrap" id="res-evaluacion-piloto" hidden>
+        <table class="mini" id="tabla-evaluacion-piloto">
+          <caption>Evaluación con ventas de jornadas confirmadas</caption>
+          <thead><tr>
+            <th>Modelo</th><th class="num">Jornadas útiles</th><th>Último corte</th>
+            <th class="num">MAE del modelo (u/día)</th><th class="num">MAE del promedio (u/día)</th><th>Estado</th>
+          </tr></thead>
           <tbody></tbody>
         </table>
       </div>

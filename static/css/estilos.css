@@ -44,7 +44,7 @@ main { padding: 22px 0 8px; display: grid; grid-template-columns: minmax(0, 1fr)
 .ayuda { color: var(--suave); margin: 0 0 12px; max-width: 70ch; }
 
 input, select, button { font: inherit; }
-input[type=search], input[type=text], input[type=number], input:not([type]), select {
+input[type=search], input[type=text], input[type=number], input[type=date], input:not([type]), select {
   padding: 8px 10px; border: 1px solid var(--borde); border-radius: 8px; background: var(--fondo); color: var(--texto); min-width: 0;
 }
 input:focus-visible, select:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid color-mix(in srgb, var(--rojo) 45%, transparent); outline-offset: 1px; }
@@ -88,7 +88,14 @@ tfoot td { font-weight: 700; background: color-mix(in srgb, var(--borde) 60%, tr
 .mini { margin-bottom: 10px; }
 .mini th { background: transparent; color: var(--texto); border-bottom: 2px solid var(--rojo); }
 .mini th small { display: block; font-weight: 400; color: var(--suave); font-size: .75rem; }
+#tabla-prediccion { min-width: 960px; }
+#tabla-prediccion th { white-space: normal; vertical-align: top; }
+#tabla-prediccion .modelo, #tabla-prediccion td:last-child { min-width: 8rem; }
 #tabla-prediccion th small { color: var(--rojo); font-weight: 600; }
+.seguimiento-stock { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--borde); }
+.seguimiento-stock h3 { margin: 0 0 8px; }
+.seguimiento-stock caption { text-align: left; color: var(--suave); margin-bottom: 6px; }
+#piloto-estado { margin-top: 10px; }
 
 .texto-ocr { white-space: pre-wrap; background: var(--fondo); border: 1px solid var(--borde); border-radius: 8px; padding: 8px 10px; font-size: .8rem; max-height: 200px; overflow: auto; }
 .cajas-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 14px; margin-top: 12px; }
